@@ -5,6 +5,7 @@
  * Copyright (C) 2024 STMicroelectronics SA
  */
 
+#include <linux/acpi.h>
 #include <linux/version.h>
 
 #include <linux/clk.h>
@@ -95,6 +96,8 @@
 #define VD55G0_EXP_MODE_FREEZE				1
 #define VD55G0_EXP_MODE_MANUAL				2
 #define VD55G0_REG_FRAME_LENGTH				VD55G0_REG_16BIT(0x0458)
+#define VD55G0_REG_MAX_EXPOSURE_LINES			VD55G0_REG_16BIT(0x096c)
+#define VD55G0_MAX_EXPOSURE_LINES_DEF			0x7fe8
 #define VD55G0_REG_ROI_X_START				VD55G0_REG_16BIT(0x045e)
 #define VD55G0_REG_ROI_X_END				VD55G0_REG_16BIT(0x0460)
 #define VD55G0_REG_ROI_Y_START				VD55G0_REG_16BIT(0x0462)
@@ -132,7 +135,7 @@
 #define VD55G0_MIN_FRAME_LENGTH				(605 + 76)
 #define VD55G0_FRAME_LENGTH_DEF				1860 /* 60 fps */
 #define VD55G0_TIMEOUT_MS				500
-#define VD55G0_MEDIA_BUS_FMT_DEF			MEDIA_BUS_FMT_Y8_1X8
+#define VD55G0_MEDIA_BUS_FMT_DEF			MEDIA_BUS_FMT_Y10_1X10 /* IPU6: RAW8 overflows the CSI2 FIFO */
 #define VD55G0_DARKCAL_PEDESTAL_DEF			0x40
 #define VD55G0_EXPO_MAX_TERM				64
 #define VD55G0_EXPO_DEF					200
@@ -163,9 +166,8 @@ static const s64 vd55g0_ev_bias_menu[] = {
 };
 
 static const char * const vd55g0_supply_name[] = {
-	"VCORE",
-	"VDDIO",
-	"VANA",
+	"avdd",
+	"dovdd",
 };
 
 static const s64 link_freq[] = {
@@ -517,10 +519,17 @@ static int vd55g0_wait_state(struct vd55g0_dev *sensor, int state,
 			       timeout_ms);
 }
 
+static uint led_ctrl = 0x12;
+module_param(led_ctrl, uint, 0644);
+MODULE_PARM_DESC(led_ctrl, "GPIO_x_CTRL value for LED GPIOs in flash mode (0x12 strobe as on Windows, 0x02 strobe, 0x22 inverted strobe, 0x03 PWM strobe, 0x15 always high)");
+
 static int vd55g0_update_gpio_mode(struct vd55g0_dev *sensor, u32 mode,
 				   int gpio)
 {
 	u8 index2val[] = {0x01, 0x02, 0x06, 0x0a};
+
+	if (mode == VD55G0_GPIO_MODE_STROBE)
+		return vd55g0_write_reg(sensor, VD55G0_REG_GPIO_0_CTRL + gpio, led_ctrl, NULL);
 
 	return vd55g0_write_reg(sensor, VD55G0_REG_GPIO_0_CTRL + gpio,
 				index2val[mode], NULL);
@@ -983,6 +992,18 @@ static int vd55g0_stream_enable(struct vd55g0_dev *sensor)
 		goto err_rpm_put;
 
 	ret = vd55g0_apply_settings(sensor);
+	if (ret)
+		goto err_rpm_put;
+
+	/*
+	 * The Surface IR emitter cuts out when the strobe covers more than
+	 * ~70% of the frame, so cap the exposure at 60% while it is on.
+	 * Note: only applied at stream start (the register is SW_STANDBY only),
+	 * so toggling led_mode mid-stream keeps the previous limit until restart.
+	 */
+	ret = vd55g0_write_reg(sensor, VD55G0_REG_MAX_EXPOSURE_LINES,
+			       sensor->flash_en ? sensor->frame_length * 3 / 5 :
+			       VD55G0_MAX_EXPOSURE_LINES_DEF, NULL);
 	if (ret)
 		goto err_rpm_put;
 
@@ -1848,6 +1869,10 @@ static int vd55g0_parse_dt_gpios_array(struct vd55g0_dev *sensor,
 	return 0;
 }
 
+static uint leds = 0x2;
+module_param(leds, uint, 0444);
+MODULE_PARM_DESC(leds, "Bit mask of sensor GPIOs that strobe the illumination LED when no st,leds property exists (Surface Pro 9 IR emitter: GPIO1)");
+
 static int vd55g0_parse_dt_gpios(struct vd55g0_dev *sensor)
 {
 	struct i2c_client *client = sensor->i2c_client;
@@ -1868,6 +1893,13 @@ static int vd55g0_parse_dt_gpios(struct vd55g0_dev *sensor)
 					  &nb_gpios_leds);
 	if (ret)
 		return ret;
+
+	if (!nb_gpios_leds && leds) {
+		for (i = 0; i < VD55G0_NB_GPIOS; i++)
+			if (leds & BIT(i))
+				gpios->leds[nb_gpios_leds++] = i;
+		dev_info(&client->dev, "%d LED GPIO(s) from the leds parameter\n", nb_gpios_leds);
+	}
 
 	ret = vd55g0_parse_dt_gpios_array(sensor, "st,out-sync",
 					  (u32 *)&gpios->out_sync,
@@ -1949,7 +1981,7 @@ static int vd55g0_probe(struct i2c_client *client)
 
 	sensor->current_mode = &vd55g0_mode_data[VD55G0_DEFAULT_MODE];
 
-	handle = fwnode_graph_get_next_endpoint(of_fwnode_handle(dev->of_node),
+	handle = fwnode_graph_get_next_endpoint(dev_fwnode(dev),
 						NULL);
 	if (!handle) {
 		dev_err(dev, "handle node not found\n");
@@ -2087,6 +2119,12 @@ static const struct of_device_id vd55g0_dt_ids[] = {
 };
 MODULE_DEVICE_TABLE(of, vd55g0_dt_ids);
 
+static const struct acpi_device_id vd55g0_acpi_ids[] = {
+	{ "SMO55F0" },	/* Microsoft Surface IR camera */
+	{ }
+};
+MODULE_DEVICE_TABLE(acpi, vd55g0_acpi_ids);
+
 static const struct dev_pm_ops vd55g0_pm_ops = {
 	SET_RUNTIME_PM_OPS(vd55g0_power_off, vd55g0_power_on, NULL)
 };
@@ -2095,6 +2133,7 @@ static struct i2c_driver vd55g0_i2c_driver = {
 	.driver = {
 		.name  = "vd55g0",
 		.of_match_table = vd55g0_dt_ids,
+		.acpi_match_table = vd55g0_acpi_ids,
 		.pm = &vd55g0_pm_ops,
 	},
 #if KERNEL_VERSION(6, 3, 0) > LINUX_VERSION_CODE
