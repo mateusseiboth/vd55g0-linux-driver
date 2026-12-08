@@ -1981,12 +1981,15 @@ static int vd55g0_probe(struct i2c_client *client)
 
 	sensor->current_mode = &vd55g0_mode_data[VD55G0_DEFAULT_MODE];
 
+	/*
+	 * On ACPI machines the endpoint comes from a bridge driver (ipu-bridge,
+	 * when the IPU's driver loads), which may run after this probe.
+	 */
 	handle = fwnode_graph_get_next_endpoint(dev_fwnode(dev),
 						NULL);
-	if (!handle) {
-		dev_err(dev, "handle node not found\n");
-		return -EINVAL;
-	}
+	if (!handle)
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "waiting for fwnode graph endpoint\n");
 
 	sensor->reset_gpio = devm_gpiod_get_optional(dev, "reset",
 						     GPIOD_OUT_HIGH);
